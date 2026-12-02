@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"golang.org/x/sys/unix"
 	"io"
@@ -23,6 +24,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	pb "go.chromium.org/chromiumos/vm_tools/tremplin_proto"
@@ -738,8 +741,7 @@ func (s *tremplinServer) handleCreateImageOperation(name string, op api.Operatio
 			req.FailureReason = fmt.Sprintf("failed to create container from image: %v", err)
 			break
 		}
-		_, err = op.AddHandler(func(op api.Operation) { s.handleCreateOperation(op, name) })
-		if err != nil {
+		if _, err := s.watchCreateOperation(op, name, createUnpackHeartbeatInterval, createUnpackHeartbeatTimeout); err != nil {
 			log.Fatal("Failed to add create operation handler: ", err)
 		}
 		return
@@ -781,11 +783,181 @@ func (s *tremplinServer) isContainerMetadataKeySet(containerName string, key str
 	return metadata.Properties[key] == "true", nil
 }
 
-func (s *tremplinServer) handleCreateOperation(op api.Operation, finalName string) {
+// Chrome's CrostiniRestarter resets its 5-minute kCreateContainer timeout
+// only on DOWNLOADING progress updates. While LXD extracts rootfs.squashfs
+// via unsquashfs it emits no progress events, so send periodic keepalives
+// during image unpack. createUnpackHeartbeatTimeout bounds the heartbeat
+// window from the first unpack tick, so Chrome's 5-minute timer still times
+// out a wedged unpack ~20 minutes after unpack starts.
+const (
+	createUnpackHeartbeatInterval = 30 * time.Second
+	createUnpackHeartbeatTimeout  = 15 * time.Minute
+)
+
+// createOperation is the common subset of lxd.Operation (CreateInstance) and
+// lxd.RemoteOperation (CreateInstanceFromImage).
+type createOperation interface {
+	AddHandler(function func(api.Operation)) (*lxd.EventTarget, error)
+	Wait() error
+}
+
+// isCreateUnpacking reports whether an LXD container-creation operation is in
+// the post-download image unpack phase.
+func isCreateUnpacking(op api.Operation) bool {
+	if op.StatusCode != api.Running || op.Metadata == nil {
+		return false
+	}
+	if _, ok := op.Metadata["download_progress"]; ok {
+		return false
+	}
+	if _, ok := op.Metadata["create_instance_from_image_unpack_progress"]; ok {
+		return true
+	}
+	progress, _ := op.Metadata["progress"].(map[string]any)
+	stage, _ := progress["stage"].(string)
+	return stage == "create_instance_from_image_unpack"
+}
+
+// isCreateOpUnpacking queries LXD for the in-progress container creation
+// operation without touching LXD client structs that race with its event loop.
+func (s *tremplinServer) isCreateOpUnpacking() bool {
+	ops, err := s.lxd.GetOperations()
+	if err != nil {
+		log.Printf("Failed to query LXD operations for unpack check: %v", err)
+		return false
+	}
+	for _, op := range ops {
+		if !isCreateUnpacking(op) {
+			continue
+		}
+		for _, key := range []string{"containers", "instances"} {
+			for _, res := range op.Resources[key] {
+				if name, err := getContainerName(res); err == nil && name == createContainerName {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (s *tremplinServer) watchCreateOperation(op createOperation, finalName string, interval, timeout time.Duration) (<-chan struct{}, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var seenEvent atomic.Bool
+	var unpacking atomic.Bool
+	// sendMu serializes stopping heartbeats with an in-flight UpdateCreateStatus
+	// RPC without blocking handleCreateOperation on an uncancelable LXD
+	// GetOperations() call or on the heartbeat goroutine having started yet.
+	var sendMu sync.Mutex
+	stop := func() {
+		cancel()
+		sendMu.Lock()
+		sendMu.Unlock()
+	}
+
+	if _, err := op.AddHandler(func(op api.Operation) {
+		s.handleCreateOperation(op, finalName, &seenEvent, &unpacking, stop)
+	}); err != nil {
+		cancel()
+		close(done)
+		return nil, err
+	}
+
+	// If a terminal event already fired while AddHandler ran, skip spawning
+	// background goroutines.
+	if ctx.Err() != nil {
+		close(done)
+		return done, nil
+	}
+
+	// Ensure the heartbeat goroutine stops even if the LXD event stream
+	// disconnects before delivering a terminal operation status.
+	go func() {
+		_ = op.Wait()
+		cancel()
+	}()
+
+	go func() {
+		defer close(done)
+		defer cancel()
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		var unpackCtx context.Context
+		var unpackDone <-chan struct{}
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-unpackDone:
+				return
+			case <-ticker.C:
+				// select chooses pseudo-randomly if multiple cases are ready.
+				if ctx.Err() != nil {
+					return
+				}
+				// Re-check LXD only until the first event arrives, since LXD may
+				// emit its single unpack metadata event before AddHandler
+				// attaches on local/cached images.
+				if !unpacking.Load() {
+					if seenEvent.Load() || !s.isCreateOpUnpacking() {
+						continue
+					}
+					unpacking.Store(true)
+					// Re-check ctx because isCreateOpUnpacking performs an LXD RPC.
+					if ctx.Err() != nil {
+						return
+					}
+				}
+				if unpackCtx == nil {
+					var unpackCancel context.CancelFunc
+					unpackCtx, unpackCancel = context.WithTimeout(ctx, timeout)
+					defer func() {
+						if errors.Is(unpackCtx.Err(), context.DeadlineExceeded) {
+							log.Printf("Stopping container unpack heartbeat after %v", timeout)
+						}
+						unpackCancel()
+					}()
+					unpackDone = unpackCtx.Done()
+				}
+				sendMu.Lock()
+				if unpackCtx.Err() == nil {
+					// Reuse DOWNLOADING(100) so cicerone forwards
+					// OnContainerDownloading(100) to Chrome and resets
+					// kCreateContainer's 5-minute timeout.
+					log.Printf("Sending container unpack heartbeat for %s", finalName)
+					if _, err := s.listenerClient.UpdateCreateStatus(unpackCtx, &pb.ContainerCreationProgress{
+						ContainerName:    finalName,
+						Status:           pb.ContainerCreationProgress_DOWNLOADING,
+						DownloadProgress: 100,
+					}); err != nil && unpackCtx.Err() == nil {
+						log.Printf("Could not send unpack heartbeat on host: %v", err)
+					}
+				}
+				sendMu.Unlock()
+				if unpackCtx.Err() != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	return done, nil
+}
+
+func (s *tremplinServer) handleCreateOperation(op api.Operation, finalName string, seenEvent, unpacking *atomic.Bool, stopHeartbeat func()) {
+	seenEvent.Store(true)
 	containers := op.Resources["containers"]
 	log.Printf("Create operation handler triggered. Status: %v", op.Status)
 
 	if len(containers) != 1 {
+		// Stop heartbeats even if a terminal event omits container resources.
+		if op.StatusCode.IsFinal() {
+			stopHeartbeat()
+		}
 		log.Printf("Got %v containers instead of 1", len(containers))
 		return
 	}
@@ -801,6 +973,9 @@ func (s *tremplinServer) handleCreateOperation(op api.Operation, finalName strin
 		// it can do yet.
 		return
 	case api.Success:
+		// Stop heartbeats before reporting the terminal status so a keepalive
+		// cannot race after CREATED/FAILED.
+		stopHeartbeat()
 		if err := s.setContainerMetadataKey(createContainerName, tremplinCreatedKey); err != nil {
 			req.Status = pb.ContainerCreationProgress_FAILED
 			req.FailureReason = fmt.Sprintf("Error marking container as being a Tremplin container: %v", err)
@@ -821,12 +996,19 @@ func (s *tremplinServer) handleCreateOperation(op api.Operation, finalName strin
 			}
 			req.DownloadProgress = downloadPercent
 		} else {
+			// LXD stops emitting progress events once unsquashfs starts, so
+			// enable periodic keepalives while unpacking.
+			if isCreateUnpacking(op) {
+				unpacking.Store(true)
+			}
 			return
 		}
 	case api.Cancelled, api.Failure:
+		stopHeartbeat()
 		req.Status = pb.ContainerCreationProgress_FAILED
 		req.FailureReason = op.Err
 	default:
+		stopHeartbeat()
 		req.Status = pb.ContainerCreationProgress_UNKNOWN
 		req.FailureReason = fmt.Sprintf("unhandled create status: %s", op.Status)
 	}
@@ -988,8 +1170,7 @@ func (s *tremplinServer) CreateContainer(ctx context.Context, in *pb.CreateConta
 				return
 			}
 
-			_, err = op.AddHandler(func(op api.Operation) { s.handleCreateOperation(op, in.ContainerName) })
-			if err != nil {
+			if _, err := s.watchCreateOperation(op, in.ContainerName, createUnpackHeartbeatInterval, createUnpackHeartbeatTimeout); err != nil {
 				req.Status = pb.ContainerCreationProgress_FAILED
 				req.FailureReason = fmt.Sprintf("failed to add create operation handler: %v", err)
 				log.Fatal("Failed to add create operation handler: ", err)
